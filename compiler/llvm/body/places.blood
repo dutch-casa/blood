@@ -890,7 +890,11 @@ priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
                 let idx = reg_ssa(fe, index)
                 match m.types[ty.to_u64()] {
                     BirTypeNode.Array { elem: _, len } => {
-                        if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
+                        if !(bounds is Bounds.Proved) {
+                            bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64()))
+                        } else if len > 0u32 && idx.len > 0u64 && idx.byte(0u64) == '%' {
+                            emit_ir2(mut out, fe, "  %ib_a_~n = icmp ult i64 ~0, ~1\n  call void @llvm.assume(i1 %ib_a_~n)\n", n, idx, ir_id("", len.to_u64()))
+                        }
                         if compact is .Some {
                             let words = compact_c_words(m, memo.abi, BirRepr.C { nopad: false }, elem_ty) ?? fail BodyGap { reason: "invalid C pointer array element" }
                             compact = .Some(words)

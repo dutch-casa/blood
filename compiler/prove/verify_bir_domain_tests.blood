@@ -1452,6 +1452,63 @@ test "loop-header invariant i <= seq.len() handles field-projected buf (without 
         if is_chk { assert vdt_post_proved(infer_bir(types, f).blocks[4].insts[1]) }
         else { assert vdt_err(types, f) is Option.None }
     }
+
+    // 3. Wrapping `+1` sieve outer loop (`let p: u64 = 2; while p * p <= lim { flags[p]; p = p +_wrap 1 }`):
+    //    `vb_loop_refine_idx_len` preserves `p >= 2` alongside `p <= arr_len` in `Mode.Infer`, so
+    //    `p * p` upgrades to `IntMulNoWrap`, `p <= p * p <= lim` discharges `flags[p]` when
+    //    `arr_len == 1024` (`lim <= 1023`), and rejects forged `Bounds.Proved` when `arr_len == 1023`.
+    for (arr_len, bnd, expect_proved) in [
+        (1024u32, chk, true),
+        (1024u32, prv, true),
+        (1023u32, chk, false),
+        (1023u32, prv, false),
+    ] {
+        let stypes = types.clone()
+        stypes.push(compiler.BirTypeNode.Array { elem: 2u32, len: arr_len })
+        let arr_ty = (stypes.len() - 1u64).to_u32()
+        // slots: 0=raw_lim(u64), 1=lim(u64), 2=p(u64), 3=flags([u8; arr_len])
+        // regs: 0=raw_lim, 1=mask1023, 2=lim, 3=two, 4=one, 5=p_h, 6=sq, 7=lim_h, 8=cond, 9=p_b, 10=elem, 11=p_inc, 12=unit
+        let sf = vdt_fn(
+            [vdt_slot(0, 3), vdt_slot(1, 3), vdt_slot(2, 3), vdt_slot(3, arr_ty)],
+            [3, 3, 3, 3, 3, 3, 3, 3, 1, 3, 2, 3, 0],
+            [
+                vdt_blk(0, [
+                    vdt_inst(compiler.BirOp.LoadPlace { dst: 0, place: vdt_place(0) }),
+                    vdt_u64(1, 1023),
+                    vdt_inst(compiler.BirOp.Binary { dst: 2, operand_ty: 3, op: compiler.BirBinOp.BitAnd, lhs: 0, rhs: 1 }),
+                    vdt_inst(compiler.BirOp.StorePlace { place: vdt_place(1), src: 2 }),
+                    vdt_u64(3, 2),
+                    vdt_u64(4, 1),
+                    vdt_inst(compiler.BirOp.StorePlace { place: vdt_place(2), src: 3 }),
+                    vdt_unit(12),
+                ], compiler.BirTerminator.Jump { target: 1 }),
+                vdt_blk(1, [
+                    vdt_inst(compiler.BirOp.LoadPlace { dst: 5, place: vdt_place(2) }),
+                    vdt_inst(compiler.BirOp.Binary { dst: 6, operand_ty: 3, op: compiler.BirBinOp.IntMulWrap, lhs: 5, rhs: 5 }),
+                    vdt_inst(compiler.BirOp.LoadPlace { dst: 7, place: vdt_place(1) }),
+                    vdt_inst(compiler.BirOp.Binary { dst: 8, operand_ty: 3, op: compiler.BirBinOp.Le, lhs: 6, rhs: 7 }),
+                ], compiler.BirTerminator.Branch { cond: 8, then_bb: 2, else_bb: 3, weights: Option.None }),
+                vdt_blk(2, [
+                    vdt_inst(compiler.BirOp.LoadPlace { dst: 9, place: vdt_place(2) }),
+                    vdt_inst(compiler.BirOp.LoadPlace { dst: 10, place: vdt_idx(3, Option.None, 9, bnd) }),
+                    vdt_inst(compiler.BirOp.Binary { dst: 11, operand_ty: 3, op: compiler.BirBinOp.IntAddWrap, lhs: 9, rhs: 4 }),
+                    vdt_inst(compiler.BirOp.StorePlace { place: vdt_place(2), src: 11 }),
+                ], compiler.BirTerminator.Jump { target: 1 }),
+                vdt_blk(3, [], compiler.BirTerminator.Return { value: 12, origin: Option.None }),
+            ],
+        )
+        if bnd is compiler.Bounds.Checked {
+            let inf = infer_bir(stypes, sf)
+            assert vt_unit_err(stypes, inf) is Option.None
+            assert vdt_proved_idx(inf.blocks[2].insts[1], 0) == expect_proved
+            assert inf.blocks[1].insts[1].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntMulNoWrap, .. }
+            assert inf.blocks[2].insts[2].op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddNoWrap, .. }
+        } else if expect_proved {
+            assert vdt_err(stypes, sf) is Option.None
+        } else {
+            assert vdt_site(vdt_err(stypes, sf)) is Option.Some(ProofSite.IndexBounds)
+        }
+    }
 }
 
 /// `requires (at <= bytes.len &&) at + n <= bytes.len` (trapping `Branch` inside `ContractBegin..ContractEnd`)

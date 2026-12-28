@@ -113,6 +113,36 @@ test "indexing a const fixed array is one GEP into .rodata behind its bounds che
     }
 }
 
+test "proved fixed-array indexing emits llvm.assume for SSA indices and skips it for constant indices" {
+    let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = const_index_ctx()?
+    let sym = const_index_sym(m, mut memo)?
+    let place = BirPlace { root: 0, projections: [BirProj.Index { index: 3, elem_ty: 1, bounds: Bounds.Proved }] }
+    let at = InstPosition { block: 0, index: 2, origin: Option<u32>.Some(5) }
+    let fe_ssa = FnEmitter { at: Option<InstPosition>.Some(at), ..fe.clone() }
+    let out_ssa = ""
+    push_place_load(mut out_ssa, mut fe_ssa, c, m, mut memo, 1, place, false)?
+    let want_ssa = ""
+    want_ssa.push("  %ib_a_0 = icmp ult i64 %r_3, 4\n")
+    want_ssa.push("  call void @llvm.assume(i1 %ib_a_0)\n")
+    want_ssa.push("  %gep_a_0 = getelementptr inbounds [4 x i8], ptr ${sym}, i64 0, i64 %r_3\n")
+    want_ssa.push("  %r_1 = load i8, ptr %gep_a_0, align 1\n")
+    assert out_ssa == want_ssa
+
+    let regs_imm = fe.frame.regs
+    regs_imm[3] = "2"
+    let fe_imm = FnEmitter {
+        frame: ValueFrame { regs: regs_imm, ..fe.frame },
+        at: Option<InstPosition>.Some(at),
+        ..fe
+    }
+    let out_imm = ""
+    push_place_load(mut out_imm, mut fe_imm, c, m, mut memo, 1, place, false)?
+    let want_imm = ""
+    want_imm.push("  %gep_a_0 = getelementptr inbounds [4 x i8], ptr ${sym}, i64 0, i64 2\n")
+    want_imm.push("  %r_1 = load i8, ptr %gep_a_0, align 1\n")
+    assert out_imm == want_imm
+}
+
 test "a const array a mut local can write keeps its stack copy" {
     {
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = const_index_ctx()?

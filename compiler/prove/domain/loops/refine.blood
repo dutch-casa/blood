@@ -159,7 +159,7 @@ priv fn vb_loop_refine(
             touched = true
         }
     }
-    if vb_loop_refine_idx_len(types, f, cfg, between, head, written, init_vals, init_spans, lw, steps, field_hazard, mut pool, mut j_env) { touched = true }
+    if vb_loop_refine_idx_len(types, f, cfg, between, head, written, init_vals, init_spans, lw, steps, field_hazard, mut safe_wrap, mut pool, mut j_env) { touched = true }
     if vb_loop_refine_unsigned_mono(types, f, cfg, head, written, init_vals, init_spans, lw, steps, mut pool, mut j_env) { touched = true }
     if touched { let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc) }
     let counter = vb_loop_counter(types, f, cfg, between, head, written, field_hazard, mut pool, mut j_env)
@@ -883,11 +883,13 @@ priv fn vb_idx_len_shared_preds(
     shared
 }
 
-/// Inductive loop-header invariant `i <= seq.len()` for a `u64` counter stepping by `+1` at most
-/// once per iteration: if `i_0 <= seq.len()` (including `i_0 == 0`) and every `i += 1` store is
-/// strictly preceded by a dominating index `seq[i]` of a length-invariant sequence (`len <=
-/// CAP_LIMIT`), then each completed step starts from `i < seq.len()` and lands at `i + 1 <=
-/// seq.len()`. On loop exit (`!(i < n)`), `n <= i <= seq.len()` follows automatically.
+/// Inductive loop-header invariant `i_0 <= i <= seq.len()` for a `u64` counter stepping by `+1`
+/// at most once per iteration: if `i_0 <= seq.len()` (including `i_0 == 0`) and every `i += 1`
+/// store is strictly preceded by a dominating index `seq[i]` of a length-invariant sequence
+/// (`len <= CAP_LIMIT`), then each completed step starts from `i < seq.len() <= u64.MAX` (never
+/// wrapping `u64`) and lands at `i_0 < i + 1 <= seq.len()`. Tightening `cur` with `ilo`, `ia <= cur`,
+/// and `safe_wrap` keeps `Mode.Infer` (before `IntAddWrap` upgrades to `IntAddNoWrap`) in exact
+/// parity with `Mode.Check`. On loop exit (`!(i < n)`), `n <= i <= seq.len()` follows automatically.
 priv fn vb_loop_refine_idx_len(
     types: Vec<compiler.BirTypeNode>,
     f: compiler.BirFunction,
@@ -900,6 +902,7 @@ priv fn vb_loop_refine_idx_len(
     lw: LoopWrites,
     steps: Vec<LoopStep>,
     field_hazard: bool,
+    mut safe_wrap: Vec<bool>,
     mut pool: BirPool,
     mut j_env: BirEnv,
 ) -> bool {
@@ -925,6 +928,7 @@ priv fn vb_loop_refine_idx_len(
         let single_exit = lw.store_cnt[si] == 1 && !lw.step_exit_bad[si]
         let once_checked = single_exit
         let once_ok = single_exit
+        let slot_added = false
         let bi = first_bi
         for _: u64 in 0..32 {
             if bi >= nb || bi >= between.len() || !between[bi] { break }
@@ -944,7 +948,7 @@ priv fn vb_loop_refine_idx_len(
                         || (init_vals[si] is Option.Some { value: ia } && vb_proves_u_le(mut pool.sc, j_env.facts, ia, la, BoundKind.Inclusive))
                     if init_ok {
                         FlowFacts.add_edge(mut j_env.facts, cur.root, la.root, la.offset, 0, BoundKind.Inclusive)
-                        added = true
+                        slot_added = true
                     }
                 }
                 if once_checked && !once_ok { break }
@@ -961,7 +965,7 @@ priv fn vb_loop_refine_idx_len(
                             || (init_vals[si] is Option.Some { value: ia } && vb_proves_u_le(mut pool.sc, j_env.facts, ia, la, BoundKind.Inclusive))
                         if init_ok {
                             FlowFacts.add_edge(mut j_env.facts, cur.root, la.root, la.offset, 0, BoundKind.Inclusive)
-                            added = true
+                            slot_added = true
                         }
                     }
                     if once_checked && !once_ok { break }
@@ -971,6 +975,19 @@ priv fn vb_loop_refine_idx_len(
             let nxt = cfg.idom.get(bi).to_u64()
             if nxt == bi || nxt >= nb { break }
             bi = nxt
+        }
+        if slot_added {
+            added = true
+            if si < safe_wrap.len() { safe_wrap[si] = true }
+            let r_idx = cur.root.to_u64()
+            if ilo > 0u64 && r_idx < j_env.facts.spans.len() {
+                if j_env.facts.spans[r_idx] is Option.Some { value: Span.Unsigned { bits: 64, lo: clo, hi: chi } } && ilo > clo && ilo <= chi {
+                    FlowFacts.set_span(mut j_env.facts, r_idx, Option.Some { value: Span.Unsigned { bits: 64, lo: ilo, hi: chi } })
+                }
+            }
+            if init_vals[si] is Option.Some { value: ia } && ia.scale == 1 && vb_aff_unsigned(j_env.facts, ia) {
+                FlowFacts.add_edge(mut j_env.facts, ia.root, cur.root, 0, ia.offset, BoundKind.Inclusive)
+            }
         }
     }
     added
