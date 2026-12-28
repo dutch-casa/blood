@@ -525,7 +525,7 @@ priv fn emit_check_text(mut out: str, mut fe: FnEmitter, ptr: str, len: str) {
 /// the next input or closing quote.
 priv fn push_check_text_writer(mut out: str, link: str) {
     push_ir_lines(mut out, [
-        "define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold noinline #0 {",
+        "define ${link}void @__blood_rt_write_err_escaped(ptr %p, i64 %len, ptr %alphabet) cold minsize noinline #0 {",
         "entry:\n  %buf = alloca [256 x i8], align 16",
         "  %quote = load i8, ptr %alphabet, align 1\n  store i8 %quote, ptr %buf, align 1",
         "  %digits = getelementptr inbounds i8, ptr %alphabet, i64 1",

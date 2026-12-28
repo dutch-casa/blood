@@ -6,9 +6,12 @@
 /// both read this list; each normalizes its own label spelling first, so policy and spelling stay
 /// separate facts.
 ///
-/// A namespace not named here is never shrunk, `std.*`, `blood.check.*`, `blood.own.*`,
-/// `blood.prove.*`, `blood.cfg.*`, `blood.parse*`, `blood.resolve.*`, `blood.eval.*` and
-/// `bench.*` included. `blood.runner.*` is deliberately absent: it is the harness that *runs* a
+/// A namespace not named here is never shrunk, `blood.check.*`, `blood.own.*`,
+/// `blood.prove.*`, `blood.cfg.*`, `blood.parse*`, `blood.resolve.*`, `blood.eval.*`,
+/// `bench.*`, and hot `std.*` paths included (only untimed one-shot `std.rt` startup/exit
+/// profile formatters, sanitizer/guard/lockdep/pool environment readers, post-`fork` lockdep
+/// reset, and ill-formed UTF-8/WTF-8 argv lossy decoders join below). `blood.runner.*` is
+/// deliberately absent: it is the harness that *runs* a
 /// test or benchmark, so its execution path is timed with the code under test and a
 /// `cold minsize` there would tax it. The `blood profile` tools are named by their own file
 /// prefixes (`psamp_`, `pstat_`, `profdata_`, `prof_asm`, `prof_sample`, `prof_yaml_`,
@@ -51,7 +54,7 @@ namespace compiler;
 
 /// Cold CLI/UX/service namespace prefixes. A label is cold exactly when a normalized plain label
 /// starts with one of these strings.
-pub const COLD_PREFIXES: [str; 121] = [
+pub const COLD_PREFIXES: [str; 139] = [
     "blood.diag.", "blood.drive.cli", "blood.drive.render", "blood.drive.ws_",
     "blood.drive.profile", "blood.drive.not_found",
     "blood.drive.psamp_", "blood.drive.pstat_", "blood.drive.profdata_", "blood.drive.prof_asm", "blood.drive.prof_sample",
@@ -100,6 +103,14 @@ pub const COLD_PREFIXES: [str; 121] = [
     "blood.emit.hdr_", "blood.emit.cdylib_header_", "blood.emit.cdylib_const_",
     "blood.emit.cdylib_emit_header_", "blood.emit.cdylib_c_",
     "blood.emit.cdylib_include_", "blood.emit.cdylib_pick_guard",
+    "std.rt.prof_emit_", "std.rt.prof_w_", "std.rt.prof_site_decode",
+    "std.rt.prof_sample_darwin_pmu", "std.rt.rt_prof_init_",
+    "std.rt.rt_prof_try_late_init", "std.rt.rt_prof_register_exit",
+    "std.rt.rt_prof_flush_thread", "std.rt.rt_sanitize_init",
+    "std.rt.guard_read_knobs", "std.rt.guard_vault_open_into",
+    "std.rt.lockdep_reset_graph_after_fork", "std.rt.lockdep_ensure_atfork_impl",
+    "std.rt.lockdep_parse_env", "std.rt.pool_env_",
+    "std.rt.rt_lossy_decode", "std.rt.rt_str_lossy", "std.rt.rt_wtf8_lossy",
 ]
 
 /// Whether a plain namespace-qualified label (`blood.diag.render`) names a cold CLI/UX/service

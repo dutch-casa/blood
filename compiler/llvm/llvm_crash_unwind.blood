@@ -1019,7 +1019,7 @@ priv fn push_windows_crash_runtime(mut out: str, link: str, target: LlvmTarget, 
     push_win_commit_stack_fn(mut out)
     push_unwind_write_wrapper(mut out, link)
     push_ir_lines(mut out, [
-        "define private void @__blood_unwind_write_body(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold noinline #0 {",
+        "define private void @__blood_unwind_write_body(i32 %signo, i64 %addr, i64 %pc, i64 %fp, i64 %sp, i64 %leaf) cold minsize noinline #0 {",
         "entry:\n  %buf = alloca [$WIN_SYM_PATH_BYTES x i8], align 16",
         "  %pos = alloca i64, align 8",
         "  %num_tmp = alloca [24 x i8], align 1\n  %frames = alloca [$WIN_CRASH_MAX_FRAMES x ptr], align 8",

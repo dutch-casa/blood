@@ -576,7 +576,7 @@ test "a variant field index past the variant answers Option.None" {
 }
 
 test "one cold prefix table decides hot and cold placement for every CLI, rewrite, lint and print namespace" {
-    assert COLD_PREFIXES.len() == 121
+    assert COLD_PREFIXES.len() == 139
     for cold in [
         "blood.diag.render", "blood.drive.cli_parse", "blood.drive.render.span",
         "blood.drive.ws_commit", "blood.drive.profile_row",
@@ -634,12 +634,21 @@ test "one cold prefix table decides hot and cold placement for every CLI, rewrit
         "blood.emit.hdr_abi_memo", "blood.emit.cdylib_header_const", "blood.emit.cdylib_const_c_value",
         "blood.emit.cdylib_emit_header_with", "blood.emit.cdylib_c_ident",
         "blood.emit.cdylib_include_guard", "blood.emit.cdylib_pick_guard",
+        "std.rt.prof_emit_table", "std.rt.prof_w_u64", "std.rt.prof_site_decode",
+        "std.rt.prof_sample_darwin_pmu", "std.rt.rt_prof_init_env_with",
+        "std.rt.rt_prof_try_late_init", "std.rt.rt_prof_register_exit",
+        "std.rt.rt_prof_flush_thread", "std.rt.rt_sanitize_init",
+        "std.rt.guard_read_knobs_in", "std.rt.guard_vault_open_into",
+        "std.rt.lockdep_reset_graph_after_fork", "std.rt.lockdep_ensure_atfork_impl",
+        "std.rt.lockdep_parse_env", "std.rt.pool_env_scan_byte",
+        "std.rt.rt_lossy_decode", "std.rt.rt_str_lossy", "std.rt.rt_wtf8_lossy",
     ] {
         assert cold_label(cold)
         assert cold_label("blood_${cold}")
     }
     for hot in [
-        "std.rt.buf_free_sized", "blood.check.infer", "blood.own.solve_flow", "blood.prove.kernel",
+        "std.rt.buf_free_sized", "std.rt.slab_next", "std.rt.str_copy_bytes", "std.rt.rt_prof_active",
+        "blood.check.infer", "blood.own.solve_flow", "blood.prove.kernel",
         "blood.cfg.write_intrinsic", "blood.parse_expr", "blood.resolve.inst", "blood.eval.step",
         "bench.nbody.energy", "blood.runner.exec_sim", "blood.runner.test_batch_run",
         "blood.emit.build", "blood.link.merge", "blood.codec.read_fn_at",
