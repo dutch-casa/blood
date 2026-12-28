@@ -272,6 +272,7 @@ priv fn std_archive_partition_fns(
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     table: EmitFrozenTable,
     dep: ShardDepIndex,
+    cond_rt_stamps: Map<blood.link.UnitId, blood.Hash>,
 ) -> StdArchiveFnLayout fails { EmitFault } {
     let width = std_archive_bucket_count(fn_units.len())
     let by_bucket = Map.new<u8, Vec<(blood.query.CloseNode, str)>>()
@@ -312,7 +313,7 @@ priv fn std_archive_partition_fns(
             unit_member.insert(u.id, m_idx.to_u32())
             raw_sym_member.insert(raw.clone(), m_idx.to_u32())
             syms_here.push(raw.clone())
-            let stamp = std_archive_unit_stamp(dep, u, mut nc)
+            let stamp = std_archive_unit_stamp_with_cond_rt(dep, u, cond_rt_stamps, mut nc)
             units_out.push(StdArchiveUnit { raw_sym: raw, content: u.content, member: m_idx.to_u32(), unit_stamp: stamp })
             for r in u.refs {
                 if r is Option.Some(blood.link.DefRef.Unit { id: rid }) {
@@ -695,20 +696,33 @@ pub fn prepare_std_archive_ir(
         u.uses_frame_cone = true
         u.counted = false
     })
+    let weak_hook_nodes: Vec<blood.query.CloseNode> = []
+    let fk_scan = inp.fn_units.keys_view()
+    let fv_scan = inp.fn_units.values_view()
+    for i: u64 in 0..fk_scan.len() {
+        if std_archive_unit_overrides_weak_rt_hook(fv_scan[i]) {
+            weak_hook_nodes.push(fk_scan[i])
+        }
+    }
+    for hn in weak_hook_nodes {
+        let _ = inp.fn_units.remove(hn)
+    }
 
     let dep = match std.mem.replace<Option<ShardDepIndex>>(mut inp.dep_index, Option.None) {
         Option.Some(d) => move d
         Option.None => emit_shard_dep_index_w(inp.table, w)
     }
-    let saved_noms: Option<StdArchiveStrippedNoms> = if inp.table.nominal_labels.len() != 0u64 {
-        let stripped = std_archive_strip_nominals(inp.table, dep.label_by_id, w)
+    let cond_rt_stamps = Map.new<blood.link.UnitId, blood.Hash>()
+    let saved_noms: Option<StdArchiveStrippedNoms> = if std_archive_needs_strip(inp.table) {
+        let stripped = std_archive_strip_nominals_for_dep(inp.table, dep, w)
+        cond_rt_stamps = std.mem.replace<Map<blood.link.UnitId, blood.Hash>>(mut stripped.cond_rt_stamps, Map.new())
         Option.Some(std_archive_swap_nominals(mut dep, move stripped))
     } else {
         Option.None
     }
     let shared_rt = dep.shared_rt
 
-    let layout = std_archive_partition_fns(inp.fn_units, inp.table, dep)?
+    let layout = std_archive_partition_fns(inp.fn_units, inp.table, dep, cond_rt_stamps)?
     match move saved_noms {
         Option.Some(orig) => { let _ = std_archive_swap_nominals(mut dep, move orig) }
         Option.None => ()

@@ -12,21 +12,139 @@ priv fn std_archive_unit_has_export(fu: DirectFnUnit) -> bool {
     }
 }
 
-/// Return a `ShardDepIndex` with cosmetic `nominal_labels` stripped from `nom_dig`, `noms`, and
-/// `shared_rt`, reusing `dep`'s callee, const, and label maps untouched. `prof_nominal_by_key`
-/// picks the lex-first label per structural `LayoutHash` across the closed bundle, so the sealed
-/// `std` closure and a caller's closure routinely disagree on labels (for example
-/// `BlockingSpawnCell` vs `Malformed`). Labels affect only human-readable type-glue symbol prefixes
-/// (`t_<Label>_<32hex>`); archived members carry their own `weak_odr` `glue_XX.o` buckets for the
-/// labels they were rendered with, and `std_archive_resolve_member_deps` already tracks transitive
-/// dependencies through them. Kept caller shards still stamp against the labeled `dep`;
-/// `row_stamps` is swapped out while stripped and restored alongside the labeled nominals.
+/// Whether `fu` defines one of the optional strong `@c_fn` overrides for `rt.ll`'s weak default
+/// stubs (`blood_restore_abnormal_exit`, `blood_restore_abnormal_exit_async`). Omitted from
+/// `libblood_std-<digest>.a` so non-TUI programs do not resolve `rt.o`'s weak no-op hooks against
+/// the archive's symbol table and pull in `std/rt/term_exit`; callers that root those hooks emit
+/// the two thin dispatchers in their own `std` shard while still linking `std/rt/term_exit` from
+/// the archive.
+priv fn std_archive_unit_overrides_weak_rt_hook(fu: DirectFnUnit) -> bool {
+    if fu.unit.body.len() == 0u64 || fu.unit.strings.len() == 0u64 { return false }
+    try {
+        match blood.link.decode_unit_parts(fu.content, fu.unit, fu.unit_refs, fu.unit.body)?.export_name {
+            Option.Some(name) =>
+                name == compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT
+                    || name == compiler.RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC
+            Option.None => false
+        }
+    } catch {
+        blood.Unsupported { .. } => true
+        std.Malformed { .. } => true
+    }
+}
+
+priv fn std_archive_is_conditional_rt_name(name: str) -> bool {
+    blood.link.rt_need_of(name) is .Some(need) && blood.link.rt_is_conditional_need(need)
+}
+
+priv fn std_archive_needs_strip(table: EmitFrozenTable) -> bool {
+    if table.nominal_labels.len() != 0u64 { return true }
+    for b in table.rt_bindings {
+        if std_archive_is_conditional_rt_name(b.name) { return true }
+    }
+    for r in table.rt_by_name {
+        if std_archive_is_conditional_rt_name(r.name) { return true }
+    }
+    false
+}
+
+priv fn std_archive_cond_rt_ids(table: EmitFrozenTable) -> Set<blood.link.UnitId> {
+    let uncond = Set.new<blood.link.UnitId>()
+    for b in table.rt_bindings {
+        if !std_archive_is_conditional_rt_name(b.name) { let _ = uncond.insert(b.id) }
+    }
+    for r in table.rt_by_name {
+        if !std_archive_is_conditional_rt_name(r.name) { let _ = uncond.insert(r.id) }
+    }
+    let cond = Set.new<blood.link.UnitId>()
+    for b in table.rt_bindings {
+        if std_archive_is_conditional_rt_name(b.name) && !uncond.contains(b.id) {
+            let _ = cond.insert(b.id)
+        }
+    }
+    for r in table.rt_by_name {
+        if std_archive_is_conditional_rt_name(r.name) && !uncond.contains(r.id) {
+            let _ = cond.insert(r.id)
+        }
+    }
+    move cond
+}
+
+priv fn std_archive_cond_rt_unit_digest(
+    uid: blood.link.UnitId,
+    table: EmitFrozenTable,
+    label_by_id: Map<blood.link.UnitId, str>,
+    noms: NomClosure,
+) -> blood.Hash {
+    let buf: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let b_names: Vec<str> = []
+    for b in table.rt_bindings {
+        if b.id == uid && std_archive_is_conditional_rt_name(b.name) {
+            b_names.push(b.name.clone())
+        }
+    }
+    bind.Pack.pack(b_names, mut buf.items)
+    let r_names: Vec<str> = []
+    for r in table.rt_by_name {
+        if r.id == uid && std_archive_is_conditional_rt_name(r.name) {
+            r_names.push(r.name.clone())
+        }
+    }
+    bind.Pack.pack(r_names, mut buf.items)
+    let abis: Vec<blood.link.CalleeAbi> = []
+    let nom_roots: Vec<blood.link.LayoutId> = []
+    for rc in table.rt_callees {
+        if rc.id == uid {
+            for d in rc.defs { nom_roots.push(d) }
+            abis.push(rc.clone())
+        }
+    }
+    bind.Pack.pack(abis, mut buf.items)
+    match label_by_id.get_view(uid) {
+        .Some(lbl) => { buf.push(1u8); bind.Pack.pack(lbl, mut buf.items) }
+        .None => buf.push(0u8)
+    }
+    let fails_here: Vec<blood.link.CalleeFailure> = []
+    for rf in table.rt_failures {
+        if rf.id == uid {
+            nom_roots.push(rf.failure.result_layout)
+            for g in rf.failure.group { nom_roots.push(g) }
+            for d in rf.failure.defs { nom_roots.push(d) }
+            fails_here.push(rf.clone())
+        }
+    }
+    bind.Pack.pack(fails_here, mut buf.items)
+    if nom_roots.len() == 0u64 || noms.nw == 0u64 {
+        bind.Pack.pack(0u64, mut buf.items)
+    } else {
+        let acc: Vec<u64> = Vec.filled(noms.nw, 0u64)
+        let stk: Vec<u32> = []
+        for r in nom_roots { emit_nom_walk_root(mut acc, r, noms, mut stk) }
+        emit_pack_nom_bits(acc, noms, mut buf)
+    }
+    blood.digest(STD_ARCHIVE_COND_RT_DOMAIN, buf.view_of())
+}
+
+/// Return a `ShardDepIndex` overlay with cosmetic `nominal_labels` stripped from `nom_dig`,
+/// `noms`, and `shared_rt`, and conditional runtime helpers (`blood.link.rt_is_conditional_need`)
+/// normalized out of `shared_rt` into `callee_dig`/`callee_noms` and `cond_rt_stamps`.
+/// Sealing `std` closes `fork`-using `std` modules (pulling conditional `RtNeed.TaskBox` helpers),
+/// whereas downstream programs without `fork` close only unconditional runtime helpers; keeping
+/// `shared_rt` over the unconditional runtime closure lets both hit the archive while binding
+/// conditional runtime ABIs, failures, labels, and reachable nominals into any unit that calls or
+/// defines them. Kept caller shards still stamp against the unstripped `dep`; `row_stamps` and
+/// conditional runtime maps are swapped out while stripped and restored before kept-shard stamping.
 priv struct StdArchiveStrippedNoms {
     priv shared_rt: blood.Hash
     priv nom_dig: Map<blood.link.LayoutId, blood.Hash>
     priv nom_edges: Map<blood.link.LayoutId, Vec<blood.link.LayoutId>>
     priv noms: NomClosure
     priv row_stamps: Map<blood.link.UnitId, blood.Hash> = Map.new()
+    priv has_cond_rt: bool = false
+    priv rt_callee_ids: Set<blood.link.UnitId> = Set.new()
+    priv callee_dig: Map<blood.link.UnitId, blood.Hash> = Map.new()
+    priv callee_noms: Map<blood.link.UnitId, Vec<blood.link.LayoutId>> = Map.new()
+    priv cond_rt_stamps: Map<blood.link.UnitId, blood.Hash> = Map.new()
 }
 
 priv fn std_archive_strip_nominals(
@@ -40,9 +158,116 @@ priv fn std_archive_strip_nominals(
     StdArchiveStrippedNoms { shared_rt, nom_dig: move nom_dig, nom_edges: move nom_edges, noms: move noms }
 }
 
+priv fn std_archive_strip_nominals_for_dep(
+    table: EmitFrozenTable,
+    dep: ShardDepIndex,
+    workers: u64,
+) -> StdArchiveStrippedNoms {
+    let cond_ids = std_archive_cond_rt_ids(table)
+    if cond_ids.len() == 0u64 {
+        return std_archive_strip_nominals(table, dep.label_by_id, workers)
+    }
+    let (nom_dig, nom_edges) = emit_nom_index(table.nominals, Map.new<blood.link.LayoutId, str>(), workers, 0u64)
+    let rt_bindings: Vec<blood.link.UnitRtBinding> = []
+    for b in table.rt_bindings {
+        if !std_archive_is_conditional_rt_name(b.name) { rt_bindings.push(b.clone()) }
+    }
+    let rt_by_name: Vec<FrozenRtNameEntry> = []
+    for r in table.rt_by_name {
+        if !std_archive_is_conditional_rt_name(r.name) { rt_by_name.push(r.clone()) }
+    }
+    let rt_callees: Vec<blood.link.CalleeAbi> = []
+    for rc in table.rt_callees {
+        if !cond_ids.contains(rc.id) { rt_callees.push(rc.clone()) }
+    }
+    let rt_failures: Vec<blood.link.CalleeFailure> = []
+    for rf in table.rt_failures {
+        if !cond_ids.contains(rf.id) { rt_failures.push(rf.clone()) }
+    }
+    let base_table = EmitFrozenTable {
+        target: table.target.clone(),
+        rt_mode: table.rt_mode,
+        emitter: table.emitter.clone(),
+        unchecked_bounds: table.unchecked_bounds,
+        recoverable_handles: table.recoverable_handles,
+        rt_bindings,
+        rt_callees,
+        rt_failures,
+        rt_by_name,
+        callees: [],
+        consts: [],
+        nominals: [],
+        apple_objc: table.apple_objc,
+        simd_isa: table.simd_isa,
+        target_attrs: table.target_attrs.clone(),
+    }
+    let rt_nom_roots = emit_rt_nom_roots(base_table)
+    let (shared_rt, noms) = emit_shared_rt_of(base_table, dep.label_by_id, rt_nom_roots, nom_dig, nom_edges)
+
+    let rt_callee_ids = Set.with_capacity<blood.link.UnitId>(dep.rt_callee_ids.len())
+    for id in dep.rt_callee_ids.items_view() {
+        if !cond_ids.contains(id) { let _ = rt_callee_ids.insert(id) }
+    }
+    let callee_dig = dep.callee_dig.clone()
+    let callee_noms = dep.callee_noms.clone()
+    let cb: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let covered = Set.with_capacity<blood.link.UnitId>(cond_ids.len())
+    for ce in table.callees {
+        if cond_ids.contains(ce.id) {
+            let (dig, ns) = emit_callee_dep_digest_into(ce, dep.label_by_id, mut cb)
+            callee_dig.insert(ce.id, dig)
+            if ns.len() > 0u64 { callee_noms.insert(ce.id, ns) } else { let _ = callee_noms.remove(ce.id) }
+            let _ = covered.insert(ce.id)
+        }
+    }
+    for rc in table.rt_callees {
+        if cond_ids.contains(rc.id) && !covered.contains(rc.id) {
+            let failure: Option<blood.link.FailureSet> = for rf in table.rt_failures {
+                if rf.id == rc.id { break Option.Some(rf.failure.clone()) }
+            } else { Option.None }
+            let synth = FrozenCalleeEntry { id: rc.id, abi: rc.clone(), failure }
+            let (dig, ns) = emit_callee_dep_digest_into(synth, dep.label_by_id, mut cb)
+            callee_dig.insert(rc.id, dig)
+            if ns.len() > 0u64 { callee_noms.insert(rc.id, ns) } else { let _ = callee_noms.remove(rc.id) }
+            let _ = covered.insert(rc.id)
+        }
+    }
+    let cond_rt_stamps = Map.with_capacity<blood.link.UnitId, blood.Hash>(cond_ids.len())
+    for uid in cond_ids.items_view() {
+        cond_rt_stamps.insert(uid, std_archive_cond_rt_unit_digest(uid, table, dep.label_by_id, noms))
+    }
+    StdArchiveStrippedNoms {
+        shared_rt,
+        nom_dig: move nom_dig,
+        nom_edges: move nom_edges,
+        noms: move noms,
+        has_cond_rt: true,
+        rt_callee_ids: move rt_callee_ids,
+        callee_dig: move callee_dig,
+        callee_noms: move callee_noms,
+        cond_rt_stamps: move cond_rt_stamps,
+    }
+}
+
 priv fn std_archive_swap_nominals(mut dep: ShardDepIndex, move next: StdArchiveStrippedNoms) -> StdArchiveStrippedNoms {
     let prev_rt = dep.shared_rt
     dep.shared_rt = next.shared_rt
+    let has_cond_rt = next.has_cond_rt
+    let prev_rt_ids = if has_cond_rt {
+        std.mem.replace<Set<blood.link.UnitId>>(mut dep.rt_callee_ids, move next.rt_callee_ids)
+    } else {
+        Set.new<blood.link.UnitId>()
+    }
+    let prev_callee_dig = if has_cond_rt {
+        std.mem.replace<Map<blood.link.UnitId, blood.Hash>>(mut dep.callee_dig, move next.callee_dig)
+    } else {
+        Map.new<blood.link.UnitId, blood.Hash>()
+    }
+    let prev_callee_noms = if has_cond_rt {
+        std.mem.replace<Map<blood.link.UnitId, Vec<blood.link.LayoutId>>>(mut dep.callee_noms, move next.callee_noms)
+    } else {
+        Map.new<blood.link.UnitId, Vec<blood.link.LayoutId>>()
+    }
     StdArchiveStrippedNoms {
         shared_rt: prev_rt,
         nom_dig: std.mem.replace<Map<blood.link.LayoutId, blood.Hash>>(mut dep.nom_dig, move next.nom_dig),
@@ -51,6 +276,11 @@ priv fn std_archive_swap_nominals(mut dep: ShardDepIndex, move next: StdArchiveS
         row_stamps: std.mem.replace<Map<blood.link.UnitId, blood.Hash>>(
             mut dep.row_stamps, move next.row_stamps,
         ),
+        has_cond_rt,
+        rt_callee_ids: move prev_rt_ids,
+        callee_dig: move prev_callee_dig,
+        callee_noms: move prev_callee_noms,
+        cond_rt_stamps: move next.cond_rt_stamps,
     }
 }
 
@@ -61,20 +291,29 @@ priv fn std_archive_fold_source_stamp(stamp: blood.Hash, src: compiler.UnitSourc
     blood.digest(STD_ARCHIVE_SOURCE_STAMP_DOMAIN, sbuf.view_of())
 }
 
+priv fn std_archive_fold_cond_rt_stamp(stamp: blood.Hash, cond_dig: blood.Hash) -> blood.Hash {
+    let cbuf: Vec<u8> = Vec.with_capacity_u8(64u64)
+    bind.Pack.pack(stamp, mut cbuf.items)
+    bind.Pack.pack(cond_dig, mut cbuf.items)
+    blood.digest(STD_ARCHIVE_COND_RT_STAMP_DOMAIN, cbuf.view_of())
+}
+
 /// Unit stamp matching `emit_row_stamp`, folded with `(uses_arena_cone, uses_frame_cone,
 /// elide_heap_deadline)` when an `@export` unit diverges from the archive's conservative
 /// `(true, true)` export-cone setting or any unit (including non-`@export`) sets
 /// `elide_heap_deadline = true` (normalizing both export-cone bits to `true` for non-`@export` units,
 /// since only `@export` wrappers read them and `prepare_std_archive_ir` promotes both to `true`),
-/// and folded with the unit's `UnitSource` (borrowed from `sources` when `has_sources` is true,
-/// otherwise read from `fu.source`) so archive matching rejects missing or mismatched trap-source
-/// records (mirroring `emit_fold_shard_sources`). Callers swap in
-/// `std_archive_strip_nominals(...)` so cosmetic `nominal_labels` never cause false misses.
-priv fn std_archive_unit_stamp_with_sources(
+/// folded with `cond_rt_stamps[fu.id]` when `fu` is a conditional runtime helper, and folded with
+/// the unit's `UnitSource` (borrowed from `sources` when `has_sources` is true, otherwise read
+/// from `fu.source`) so archive matching rejects missing or mismatched trap-source records
+/// (mirroring `emit_fold_shard_sources`). Callers swap in `std_archive_strip_nominals_for_dep(...)`
+/// so cosmetic `nominal_labels` and conditional runtime presence never cause false misses.
+priv fn std_archive_unit_stamp_full(
     dep: ShardDepIndex,
     fu: DirectFnUnit,
     sources: Map<blood.link.UnitId, compiler.UnitSource>,
     has_sources: bool,
+    cond_rt_stamps: Map<blood.link.UnitId, blood.Hash>,
     mut nc: NomDigestCache,
 ) -> blood.Hash {
     let stamp = emit_row_stamp_for(dep, fu, mut nc)
@@ -87,6 +326,11 @@ priv fn std_archive_unit_stamp_with_sources(
         buf.push(if fu.elide_heap_deadline { 1u8 } else { 0u8 })
         stamp = blood.digest(STD_ARCHIVE_STAMP_DOMAIN, buf.view_of())
     }
+    if cond_rt_stamps.len() > 0u64 {
+        if cond_rt_stamps.get_cloned(fu.id) is Option.Some(cond_dig) {
+            stamp = std_archive_fold_cond_rt_stamp(stamp, cond_dig)
+        }
+    }
     if has_sources {
         if sources.get_view(fu.source_base ?? fu.id) is Option.Some(src) {
             stamp = std_archive_fold_source_stamp(stamp, src)
@@ -97,9 +341,30 @@ priv fn std_archive_unit_stamp_with_sources(
     stamp
 }
 
-priv fn std_archive_unit_stamp(dep: ShardDepIndex, fu: DirectFnUnit, mut nc: NomDigestCache) -> blood.Hash {
+priv fn std_archive_unit_stamp_with_sources(
+    dep: ShardDepIndex,
+    fu: DirectFnUnit,
+    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    has_sources: bool,
+    mut nc: NomDigestCache,
+) -> blood.Hash {
+    let empty_cond = Map.new<blood.link.UnitId, blood.Hash>()
+    std_archive_unit_stamp_full(dep, fu, sources, has_sources, empty_cond, mut nc)
+}
+
+priv fn std_archive_unit_stamp_with_cond_rt(
+    dep: ShardDepIndex,
+    fu: DirectFnUnit,
+    cond_rt_stamps: Map<blood.link.UnitId, blood.Hash>,
+    mut nc: NomDigestCache,
+) -> blood.Hash {
     let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
-    std_archive_unit_stamp_with_sources(dep, fu, empty, false, mut nc)
+    std_archive_unit_stamp_full(dep, fu, empty, false, cond_rt_stamps, mut nc)
+}
+
+priv fn std_archive_unit_stamp(dep: ShardDepIndex, fu: DirectFnUnit, mut nc: NomDigestCache) -> blood.Hash {
+    let empty_cond = Map.new<blood.link.UnitId, blood.Hash>()
+    std_archive_unit_stamp_with_cond_rt(dep, fu, empty_cond, mut nc)
 }
 
 /// Pre-plan archive eligibility shared by `std_archive_gates_ok` and `std_archive_eligible_spec`.
@@ -233,8 +498,10 @@ priv fn plan_std_archive_filter(
         Option.Some(d) => move d
         Option.None => emit_shard_dep_index_w(inp.table, inp.workers)
     }
-    let saved_noms: Option<StdArchiveStrippedNoms> = if inp.table.nominal_labels.len() != 0u64 {
-        let stripped = std_archive_strip_nominals(inp.table, dep.label_by_id, inp.workers)
+    let cond_rt_stamps = Map.new<blood.link.UnitId, blood.Hash>()
+    let saved_noms: Option<StdArchiveStrippedNoms> = if std_archive_needs_strip(inp.table) {
+        let stripped = std_archive_strip_nominals_for_dep(inp.table, dep, inp.workers)
+        cond_rt_stamps = std.mem.replace<Map<blood.link.UnitId, blood.Hash>>(mut stripped.cond_rt_stamps, Map.new())
         Option.Some(std_archive_swap_nominals(mut dep, move stripped))
     } else {
         Option.None
@@ -254,6 +521,8 @@ priv fn plan_std_archive_filter(
     let matched_nodes = Map.new<blood.query.CloseNode, u32>()
     let nc = emit_refs_cache()
     let has_sources = sources.len() > 0u64
+    let need_cond_rt = cond_rt_stamps.len()
+    let seen_cond_rt = Set.new<blood.link.UnitId>()
     let (arch_words, has_arch_words) = match std_archive_hash_words(arch_by_sym) {
         .Some(words) => (move words, true)
         .None => (Set.new<u64>(), false)
@@ -262,18 +531,26 @@ priv fn plan_std_archive_filter(
     let fn_vals = inp.fn_units.values_view()
     for i in 0..fn_keys.len() {
         let uid = fn_vals[i].id
+        let is_cond_rt = need_cond_rt > 0u64 && cond_rt_stamps.contains(uid)
         // `emit_unit_syms` only fails on `UnitId.Content`; `sanitize_fn_label` and lowercase hex
         // always satisfy `unit_sym_ok`, so non-matching `Symbol` units can skip formatting.
         let .Symbol { sym } = uid else { return .None }
-        if has_arch_words && !arch_words.contains(sym.a) { continue }
+        if has_arch_words && !arch_words.contains(sym.a) {
+            if is_cond_rt { return .None }
+            continue
+        }
         let syms = (try emit_unit_syms(uid, dep.label_by_id)).ok() ?? return .None
         let raw = compiler.sym_ident(compiler.unit_sym_text(syms.fn_sym))
-        let .Some(ai) = arch_by_sym.get_cloned_str(raw) else { continue }
+        let .Some(ai) = arch_by_sym.get_cloned_str(raw) else {
+            if is_cond_rt { return .None }
+            continue
+        }
+        if is_cond_rt { let _ = seen_cond_rt.insert(uid) }
         let au = index.units[ai]
         if fn_vals[i].counted
             || fn_vals[i].step_impure
             || fn_vals[i].content != au.content
-            || std_archive_unit_stamp_with_sources(dep, fn_vals[i], sources, has_sources, mut nc) != au.unit_stamp
+            || std_archive_unit_stamp_full(dep, fn_vals[i], sources, has_sources, cond_rt_stamps, mut nc) != au.unit_stamp
         {
             let _ = blocked.push(au.member.to_u64())
             any_blocked = true
@@ -281,6 +558,7 @@ priv fn plan_std_archive_filter(
             matched_nodes.insert(fn_keys[i], au.member)
         }
     }
+    if seen_cond_rt.len() != need_cond_rt { return Option.None }
     if matched_nodes.len() == 0u64 { return Option.None }
 
     // Restore labeled nominal digests before recomputing kept-shard `spec_digest` values below.

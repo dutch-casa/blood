@@ -349,7 +349,7 @@ test "std_archive_key normalizes Dev/Test vs Release, distinguishes O1/O3, and i
     let sm15 = emit_backing_spec_for_std_archive(mac15, blood.drive_core.EmitPurpose.Release, false)
     assert std_archive_key(rk1, em1, sm14) == std_archive_key(rk1, em1, sm15)
 
-    // Key domain v4 differs from legacy v1/v2/v3 so older archives cannot be reused.
+    // Key domain v5 differs from legacy v1..v4 so older archives cannot be reused.
     let key_raw: Vec<u8> = []
     bind.Pack.pack(STD_ARCHIVE_FORMAT_VERSION, mut key_raw.items)
     bind.Pack.pack(rk1, mut key_raw.items)
@@ -360,7 +360,8 @@ test "std_archive_key normalizes Dev/Test vs Release, distinguishes O1/O3, and i
     assert k_rel_o1 != blood.digest("b2.emit.std-archive-key.v1", key_raw.view_of())
     assert k_rel_o1 != blood.digest("b2.emit.std-archive-key.v2", key_raw.view_of())
     assert k_rel_o1 != blood.digest("b2.emit.std-archive-key.v3", key_raw.view_of())
-    assert k_rel_o1 == blood.digest("b2.emit.std-archive-key.v4", key_raw.view_of())
+    assert k_rel_o1 != blood.digest("b2.emit.std-archive-key.v4", key_raw.view_of())
+    assert k_rel_o1 == blood.digest("blood.emit.std-archive-key.v5", key_raw.view_of())
 }
 
 test "BackingObjSpec rejects native CPU, LTO, PGO, sanitizer, remarks, and -Xclang" {
@@ -3795,4 +3796,161 @@ test "prepare_std_archive_ir mirrors depth-4 tiny @inline helpers only for Relea
         canon_count += std.text.count(unit.ir, h4_canon)
     }
     assert canon_count == 1
+}
+
+test "filter_std_archive_plan normalizes conditional task-box runtime helpers and blocks tampered bindings" {
+    provide { std.os.Libc } {
+        let target = "x86_64-unknown-linux-gnu"
+        let em = sat_emitter(99u64, "")?
+        let cc = CcIdentity { version: "clang 19", target: target.clone(), flags: sat_base_flags() }
+        let spec = emit_backing_spec_for_std_archive(cc, blood.drive_core.EmitPurpose.Release, false)
+
+        let (n_rt_base, u_rt_base, r_rt_base) = sat_fn_unit("std.rt.rt_alloc", 901u64, false)?
+        let (n_tb, u_tb, r_tb) = sat_fn_unit(compiler.ForkHelper.Open.symbol(), 902u64, false)?
+        let (n_fork_fn, u_fork_fn, r_fork_fn) = sat_fn_unit("std.tasks.spawn_one", 903u64, false)?
+        let (n_plain_fn, u_plain_fn, r_plain_fn) = sat_fn_unit("std.text.plain_one", 904u64, false)?
+        let (n_user, u_user, _) = sat_fn_unit("app.main", 905u64, false)?
+
+        let tb_name = compiler.ForkHelper.Open.symbol()
+        assert blood.link.rt_need_of(tb_name) == Option.Some(blood.link.RtNeed.TaskBox)
+        assert blood.link.rt_is_conditional_need(blood.link.RtNeed.TaskBox)
+
+        let abi_base = blood.link.CalleeAbi {
+            id: u_rt_base.id, params: [], return_type: 0u32, caller_site: false,
+            fork_role: compiler.ForkRole.Ordinary, types: [.Unit], defs: [],
+        }
+        let abi_tb = blood.link.CalleeAbi {
+            id: u_tb.id, params: [], return_type: 0u32, caller_site: false,
+            fork_role: compiler.ForkRole.Helper { kind: compiler.ForkHelper.Open }, types: [.Unit], defs: [],
+        }
+        let uncond_table = EmitFrozenTable {
+            rt_bindings: [blood.link.UnitRtBinding { name: "std.rt.rt_alloc", id: u_rt_base.id }],
+            rt_callees: [abi_base.clone()],
+            rt_by_name: [FrozenRtNameEntry { name: "std.rt.rt_alloc", id: u_rt_base.id }],
+            callees: [
+                FrozenCalleeEntry { id: u_rt_base.id, abi: abi_base.clone(), failure: .None },
+                FrozenCalleeEntry { id: u_plain_fn.id, abi: blood.link.CalleeAbi { id: u_plain_fn.id, ..abi_base.clone() }, failure: .None },
+            ],
+            ..sat_empty_table(target, em)
+        }
+        let full_std_table = EmitFrozenTable {
+            rt_bindings: [
+                blood.link.UnitRtBinding { name: "std.rt.rt_alloc", id: u_rt_base.id },
+                blood.link.UnitRtBinding { name: tb_name.clone(), id: u_tb.id },
+            ],
+            rt_callees: [abi_base.clone(), abi_tb.clone()],
+            rt_by_name: [
+                FrozenRtNameEntry { name: "std.rt.rt_alloc", id: u_rt_base.id },
+                FrozenRtNameEntry { name: tb_name.clone(), id: u_tb.id },
+            ],
+            callees: [
+                FrozenCalleeEntry { id: u_rt_base.id, abi: abi_base.clone(), failure: .None },
+                FrozenCalleeEntry { id: u_tb.id, abi: abi_tb.clone(), failure: .None },
+                FrozenCalleeEntry { id: u_fork_fn.id, abi: blood.link.CalleeAbi { id: u_fork_fn.id, ..abi_base.clone() }, failure: .None },
+                FrozenCalleeEntry { id: u_plain_fn.id, abi: blood.link.CalleeAbi { id: u_plain_fn.id, ..abi_base.clone() }, failure: .None },
+            ],
+            ..sat_empty_table(target, em)
+        }
+
+        // Unstripped `shared_rt` differs because `full_std_table` carries conditional `TaskBox`.
+        let raw_dep_uncond = emit_shard_dep_index(uncond_table.clone())
+        let raw_dep_full = emit_shard_dep_index(full_std_table.clone())
+        assert raw_dep_uncond.shared_rt != raw_dep_full.shared_rt
+
+        // Stripped `shared_rt` normalizes conditional runtime helpers so both agree.
+        let dep_arch = raw_dep_full.clone()
+        let stripped_arch = std_archive_strip_nominals_for_dep(full_std_table.clone(), dep_arch, 1u64)
+        let cond_stamps_arch = std.mem.replace<Map<blood.link.UnitId, blood.Hash>>(mut stripped_arch.cond_rt_stamps, Map.new())
+        let _ = std_archive_swap_nominals(mut dep_arch, move stripped_arch)
+        assert dep_arch.shared_rt == raw_dep_uncond.shared_rt
+
+        let u_fork_caller = DirectFnUnit {
+            refs: [Option.Some(blood.link.DefRef.Unit { id: u_tb.id })],
+            ..u_fork_fn.clone()
+        }
+        let nc = emit_refs_cache()
+        let digest = sat_hash(990u64)
+        let archive_path = "/virtual/${std_archive_file_name(digest)}"
+        // Member 0: rt_alloc; Member 1: task_box_open; Member 2: spawn_one (depends on Member 1); Member 3: plain_one.
+        let index = StdArchiveIndex {
+            format_version: 1u8,
+            key: sat_hash(991u64),
+            row_key: sat_row_key("cond-rt"),
+            target: target.clone(),
+            archive_name: std_archive_file_name(digest),
+            archive_digest: digest,
+            shared_rt: dep_arch.shared_rt,
+            units: [
+                StdArchiveUnit { raw_sym: r_rt_base.clone(), content: u_rt_base.content, member: 0u32, unit_stamp: std_archive_unit_stamp_with_cond_rt(dep_arch, u_rt_base, cond_stamps_arch, mut nc) },
+                StdArchiveUnit { raw_sym: r_tb.clone(), content: u_tb.content, member: 1u32, unit_stamp: std_archive_unit_stamp_with_cond_rt(dep_arch, u_tb, cond_stamps_arch, mut nc) },
+                StdArchiveUnit { raw_sym: r_fork_fn.clone(), content: u_fork_caller.content, member: 2u32, unit_stamp: std_archive_unit_stamp_with_cond_rt(dep_arch, u_fork_caller, cond_stamps_arch, mut nc) },
+                StdArchiveUnit { raw_sym: r_plain_fn.clone(), content: u_plain_fn.content, member: 3u32, unit_stamp: std_archive_unit_stamp_with_cond_rt(dep_arch, u_plain_fn, cond_stamps_arch, mut nc) },
+            ],
+            members: [
+                StdArchiveMember { name: "fn_00.o", raw_syms: [r_rt_base], deps: [] },
+                StdArchiveMember { name: "fn_01.o", raw_syms: [r_tb], deps: [] },
+                StdArchiveMember { name: "fn_02.o", raw_syms: [r_fork_fn], deps: [1u32] },
+                StdArchiveMember { name: "fn_03.o", raw_syms: [r_plain_fn], deps: [] },
+            ],
+        }
+        let verified = VerifiedStdArchive { dir: "/virtual", archive_path: archive_path.clone(), index }
+
+        // 1. Downstream non-`fork` program (no conditional runtime helpers) hits the archive!
+        let (p_plain, i_plain, _) = sat_make_plan_and_inp(target, cc, em, uncond_table.clone(), [
+            (240u8, [(n_rt_base, u_rt_base.clone()), (n_plain_fn, u_plain_fn.clone()), (n_user, u_user.clone())]),
+        ])
+        assert filter_std_archive_plan(mut p_plain, mut i_plain, verified.clone(), blood.drive_core.LinkKind.Executable, true, "", spec) == Option.Some(archive_path.clone())
+        assert !i_plain.fn_units.contains(n_rt_base) && !i_plain.fn_units.contains(n_plain_fn)
+        assert i_plain.fn_units.contains(n_user)
+
+        // 2. Downstream `fork`-using program with matching conditional runtime helpers also hits!
+        let (p_fork, i_fork, _) = sat_make_plan_and_inp(target, cc, em, full_std_table.clone(), [
+            (240u8, [(n_rt_base, u_rt_base.clone()), (n_tb, u_tb.clone()), (n_fork_fn, u_fork_caller.clone()), (n_plain_fn, u_plain_fn.clone()), (n_user, u_user.clone())]),
+        ])
+        assert filter_std_archive_plan(mut p_fork, mut i_fork, verified.clone(), blood.drive_core.LinkKind.Executable, true, "", spec) == Option.Some(archive_path.clone())
+        assert !i_fork.fn_units.contains(n_tb) && !i_fork.fn_units.contains(n_fork_fn) && !i_fork.fn_units.contains(n_plain_fn)
+        assert i_fork.fn_units.contains(n_user)
+
+        // 3. Altered conditional runtime ABI blocks `task_box_open` and reverse-BFS blocks `spawn_one`,
+        //    while keeping independent `rt_alloc` and `plain_one` archived.
+        let abi_tb_alt = blood.link.CalleeAbi { caller_site: true, ..abi_tb }
+        let tampered_table = EmitFrozenTable {
+            rt_callees: [abi_base.clone(), abi_tb_alt.clone()],
+            callees: [
+                FrozenCalleeEntry { id: u_rt_base.id, abi: abi_base.clone(), failure: .None },
+                FrozenCalleeEntry { id: u_tb.id, abi: abi_tb_alt, failure: .None },
+                FrozenCalleeEntry { id: u_fork_fn.id, abi: blood.link.CalleeAbi { id: u_fork_fn.id, ..abi_base.clone() }, failure: .None },
+                FrozenCalleeEntry { id: u_plain_fn.id, abi: blood.link.CalleeAbi { id: u_plain_fn.id, ..abi_base.clone() }, failure: .None },
+            ],
+            ..full_std_table.clone()
+        }
+        let (p_tamp, i_tamp, _) = sat_make_plan_and_inp(target, cc, em, tampered_table, [
+            (240u8, [(n_rt_base, u_rt_base.clone()), (n_tb, u_tb.clone()), (n_fork_fn, u_fork_caller.clone()), (n_plain_fn, u_plain_fn.clone()), (n_user, u_user.clone())]),
+        ])
+        assert filter_std_archive_plan(mut p_tamp, mut i_tamp, verified.clone(), blood.drive_core.LinkKind.Executable, true, "", spec) == Option.Some(archive_path)
+        assert i_tamp.fn_units.contains(n_tb) && i_tamp.fn_units.contains(n_fork_fn) && i_tamp.fn_units.contains(n_user)
+        assert !i_tamp.fn_units.contains(n_rt_base) && !i_tamp.fn_units.contains(n_plain_fn)
+
+        // 4. Conditional runtime helper rebound to an unarchived unit fails closed (returns `.None`).
+        let (_, u_tb_unarch, _) = sat_fn_unit("std.rt.custom_unarchived_tb", 906u64, false)?
+        let n_tb_unarch = blood.query.CloseNode.Inst { memo: u_tb_unarch.content }
+        let abi_unarch = blood.link.CalleeAbi { id: u_tb_unarch.id, ..abi_base.clone() }
+        let rebound_table = EmitFrozenTable {
+            rt_bindings: [
+                blood.link.UnitRtBinding { name: "std.rt.rt_alloc", id: u_rt_base.id },
+                blood.link.UnitRtBinding { name: tb_name.clone(), id: u_tb_unarch.id },
+            ],
+            rt_callees: [abi_base, abi_unarch],
+            rt_by_name: [
+                FrozenRtNameEntry { name: "std.rt.rt_alloc", id: u_rt_base.id },
+                FrozenRtNameEntry { name: tb_name, id: u_tb_unarch.id },
+            ],
+            ..uncond_table
+        }
+        let (p_reb, i_reb, _) = sat_make_plan_and_inp(target, cc, em, rebound_table, [
+            (240u8, [(n_rt_base, u_rt_base), (n_tb_unarch, u_tb_unarch), (n_plain_fn, u_plain_fn), (n_user, u_user)]),
+        ])
+        assert filter_std_archive_plan(mut p_reb, mut i_reb, verified, blood.drive_core.LinkKind.Executable, true, "", spec) is Option.None
+        assert i_reb.fn_units.contains(n_plain_fn)
+    }
 }

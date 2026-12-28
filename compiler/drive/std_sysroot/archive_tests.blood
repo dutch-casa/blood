@@ -918,3 +918,123 @@ test "verify_k2_tables_at_in caches read-only verified tables and rejects stale,
         assert verify_k2_tables_at_in(lib, bundle_fd, cache_dir.clone(), aged_hit)
     }
 }
+
+test "k2 std archive: sealed std with conditional task-box runtime helpers hits for non-fork callers" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let host = blood.drive_core.host_target_triple()
+        assert host != ""
+        let .Some(lt) = compiler.target_from_triple(host) else {
+            assert false
+            return
+        }
+        if !blood.emit.std_archive_supported_target(lt) { return }
+
+        let saved = bp_save_env([
+            "BLOOD_OBJ_CACHE",
+            "BLOOD_QUERY_V2_COLD",
+            "BLOOD_VERIFY",
+            "BLOOD_STD_STORE",
+            "BLOOD_STD_SNAPSHOT",
+            "BLOOD_NO_VERDICT_CACHE",
+            "BLOOD_RELEASE_CC",
+            "BLOOD_LTO",
+            "BLOOD_NO_LTO",
+            "BLOOD_CPU",
+            "BLOOD_WORKER_IDLE_MS",
+            "BLOOD_QUERY_PROFILE",
+        ])
+        defer { bp_restore_env(saved) }
+
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        blood.drive_core.host_setenv("BLOOD_VERIFY", "")
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "")
+        blood.drive_core.host_setenv("BLOOD_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_NO_LTO", "")
+        blood.drive_core.host_setenv("BLOOD_CPU", "")
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_WORKER_IDLE_MS", "0")
+        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        bp_unsetenv("BLOOD_STD_STORE")
+
+        let raw_dir = std.os.temp_dir(sse_tmp(), "b2-sa-cond-rt")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        let src = "$dir/std-src"
+        let sysroot = "$dir/sysroot"
+        defer {
+            k2_test_thaw(sysroot)
+            std.os.remove_all(dir) ?? ()
+        }
+
+        sat_drive_seed_complete_std(src)?
+        // Append `CancelToken`, the four `ForkHelper` (`RtNeed.TaskBox`) definitions, and the two
+        // weak runtime abnormal-exit override `@c_fn` hooks to `std/rt.blood`. Sealing `std` closes
+        // the conditional runtime helpers while omitting the weak runtime overrides from the archive
+        // table of contents so `prog_plain` neither misses `shared_rt` nor pulls in abnormal-exit
+        // hooks it never rooted.
+        let rt_extra = std.bytes.to_str(std.sys.Fs.read("$src/std/rt.blood")?) ?? ""
+        let cond_count = 4u64
+        rt_extra.push("@derive(Copy)\npub struct CancelToken { priv cancel_addr: u64, priv parent_addr: u64 }\n")
+        rt_extra.push("pub fn task_box_open(size: u64, align: u64, token: CancelToken, drop_code: u64) -> (u64, u64, u64, u64) {\n    let _ = token\n    (size, align, drop_code, 0u64)\n}\n")
+        rt_extra.push("pub fn task_box_handoff(cell: u64, tag: u64, prev_box: u64, prev_drop: u64) {\n    let _ = (cell, tag, prev_box, prev_drop)\n}\n")
+        rt_extra.push("pub fn task_box_finish(cell: u64, mark: u64) -> u64 { cell | mark }\n")
+        rt_extra.push("pub fn task_box_release(cell: u64, prev: u64) { let _ = (cell, prev) }\n")
+        rt_extra.push("@c_fn(\"blood_restore_abnormal_exit\", signal_safe: true)\npriv fn rt_stub_restore_abnormal_exit() {}\n")
+        rt_extra.push("@c_fn(\"blood_restore_abnormal_exit_async\", signal_safe: true)\npriv fn rt_stub_restore_abnormal_exit_async() {}\n")
+        std.sys.Fs.write("$src/std/rt.blood", std.bytes.of_str(rt_extra))?
+
+        let seal_cache = "$dir/seal-cache"
+        std.sys.Fs.make_dir_all(seal_cache)?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", seal_cache)
+
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x61u64, b: 0x62u64, c: 0x63u64, d: 0x64u64 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        sat_drive_expect_ok(build_query_std_in(mut disk, src, sysroot, env)?)
+
+        let manifest = (k2_std_manifest(mut disk, sysroot)?) ?? fail NotFound {}
+        let base_lib = query_std(mut disk, sysroot, identity.image)?
+        let parsed_target = blood.drive_core.Target.parse_or_host(host)?
+        let cc_path = blood.drive_core.cc_program_for(parsed_target)
+        let (_, spec_o3) = blood.emit.std_archive_resolve_cc(cc_path, host, .Release, .O3)?
+        let key_o3 = blood.emit.std_archive_key(manifest.row_key, identity.emitter, spec_o3)
+        let v_o3 = sat_drive_verify_in_sysroot(sysroot, manifest.row_key, spec_o3.target, key_o3) ?? fail NotFound {}
+        assert v_o3.index.units.len() == k2_test_required_rt_count() + cond_count + 43u64
+
+        let sum_a = sat_drive_eval(0u64, 1u64) + sat_drive_eval(1u64, 2u64) + sat_drive_eval(2u64, 3u64)
+        let prog_plain = "$dir/prog-plain"
+        sat_drive_write_pkg(
+            prog_plain,
+            "prog_plain",
+            "namespace prog_plain;\npub fn main() -> u8 {\n    let s = std.text.sa_fn_0(1u64) + std.text.sa_fn_1(2u64) + std.text.sa_fn_2(3u64)\n    if s == ${sum_a}u64 { 19u8 } else { 1u8 }\n}\n",
+        )?
+
+        let hc_cold = "$dir/hc-cold"
+        std.sys.Fs.make_dir_all(hc_cold)?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", hc_cold)
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let lib_cold = base_lib.clone()
+        let prof_cold = blood.drive_core.RunProfile.on(1)
+        let out_cold = "$dir/bin-cold"
+        sat_drive_expect_ok(qv2_run(
+            CliInvocation { db: "$dir/db-cold", branch: "main", format: .Compact, cmd: .Build { entry: "prog_plain.main", out: out_cold.clone(), lto: .Some(.Off), opt: .Some(.O3) } },
+            prog_plain, mut lib_cold, identity, mut prof_cold,
+        )?)
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        assert sat_drive_run_bin(out_cold)? == 19u32
+
+        let hc_hit = "$dir/hc-hit"
+        std.sys.Fs.make_dir_all(hc_hit)?
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", hc_hit)
+        let lib_hit = base_lib
+        let prof_hit = blood.drive_core.RunProfile.on(1)
+        let out_hit = "$dir/bin-hit"
+        sat_drive_expect_ok(qv2_run(
+            CliInvocation { db: "$dir/db-hit", branch: "main", format: .Compact, cmd: .Build { entry: "prog_plain.main", out: out_hit.clone(), lto: .Some(.Off), opt: .Some(.O3) } },
+            prog_plain, mut lib_hit, identity, mut prof_hit,
+        )?)
+        assert sat_drive_run_bin(out_hit)? == 19u32
+        assert sat_drive_compiled(prof_hit) < sat_drive_compiled(prof_cold)
+        assert sat_drive_ir_bytes(prof_hit) < sat_drive_ir_bytes(prof_cold)
+    }
+}

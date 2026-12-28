@@ -185,6 +185,11 @@ pub fn Hash.def(h: Hash) -> compiler.DefHash {
 /// Domain tag authenticating individual 8 KiB chunks of `std.proof` hint slabs and `std.front`.
 pub const STD_PROOF_CHUNK_DOMAIN: str = "blood.query.std-proof-chunk.v1"
 
+/// Domain tags authenticating `std-archive` layout keys and conditional runtime helper stamps.
+pub const STD_ARCHIVE_KEY_DOMAIN: str = "blood.emit.std-archive-key.v5"
+pub const STD_ARCHIVE_COND_RT_DOMAIN: str = "blood.emit.std-archive-cond-rt.v1"
+pub const STD_ARCHIVE_COND_RT_STAMP_DOMAIN: str = "blood.emit.std-archive-cond-rt-stamp.v1"
+
 /// Reusable domain-separated BLAKE3 hasher for indexed wire chunks. Kept non-`Copy` because
 /// `std.hash.Blake3` holds the full chaining-value stack (~1.9 KiB).
 pub struct ChunkHasher {
